@@ -1,0 +1,145 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import bcrypt from "bcryptjs";
+import { neon } from "@neondatabase/serverless";
+import type { VaultDatabase, VaultUser } from "./types";
+import { buildInitialSeedData } from "./seed-catalog";
+
+const DB_FILE_PATH = path.resolve(process.cwd(), ".vault-data", "vault-db.json");
+const DB_TMP_PATH = `${DB_FILE_PATH}.tmp`;
+
+let writeChain: Promise<unknown> = Promise.resolve();
+
+function resolveInitialUser(): VaultUser {
+  const username = process.env.VAULT_ADMIN_USERNAME?.trim();
+  const rawHash = process.env.VAULT_ADMIN_PASSWORD_HASH?.trim();
+  const rawPassword = process.env.VAULT_ADMIN_PASSWORD;
+
+  if (!username) {
+    throw new Error(
+      "VAULT_ADMIN_USERNAME environment variable must be configured."
+    );
+  }
+
+  let passwordHash = "";
+  if (rawHash) {
+    passwordHash = rawHash.startsWith("b64:")
+      ? Buffer.from(rawHash.slice(4), "base64").toString("utf8")
+      : rawHash;
+  } else if (rawPassword) {
+    passwordHash = bcrypt.hashSync(rawPassword, 12);
+  } else {
+    throw new Error(
+      "Either VAULT_ADMIN_PASSWORD_HASH or VAULT_ADMIN_PASSWORD must be configured."
+    );
+  }
+
+  return {
+    username,
+    passwordHash,
+    sessionVersion: 1,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function createFreshDatabase(): VaultDatabase {
+  const seed = buildInitialSeedData();
+  return {
+    version: 1,
+    user: resolveInitialUser(),
+    revokedTokens: [],
+    settings: seed.settings,
+    categories: seed.categories,
+    albums: seed.albums,
+    photos: seed.photos,
+    pdfs: seed.pdfs,
+  };
+}
+
+function isNeonConfigured(): boolean {
+  return Boolean(process.env.DATABASE_URL);
+}
+
+async function ensureNeonTable() {
+  const sql = neon(process.env.DATABASE_URL!);
+  await sql`
+    CREATE TABLE IF NOT EXISTS private_vault_store (
+      id TEXT PRIMARY KEY,
+      data JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `;
+  return sql;
+}
+
+async function readLocalDb(): Promise<VaultDatabase> {
+  try {
+    const raw = await fs.readFile(DB_FILE_PATH, "utf8");
+    const parsed = JSON.parse(raw) as VaultDatabase;
+    // Prune expired revoked tokens lazily in memory
+    const nowSec = Math.floor(Date.now() / 1000);
+    parsed.revokedTokens = (parsed.revokedTokens || []).filter(
+      (t) => t.exp > nowSec
+    );
+    return parsed;
+  } catch {
+    const fresh = createFreshDatabase();
+    await fs.mkdir(path.dirname(DB_FILE_PATH), { recursive: true });
+    await fs.writeFile(DB_TMP_PATH, JSON.stringify(fresh, null, 2), "utf8");
+    await fs.rename(DB_TMP_PATH, DB_FILE_PATH);
+    return fresh;
+  }
+}
+
+async function writeLocalDb(db: VaultDatabase): Promise<void> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  db.revokedTokens = (db.revokedTokens || []).filter((t) => t.exp > nowSec);
+  await fs.mkdir(path.dirname(DB_FILE_PATH), { recursive: true });
+  await fs.writeFile(DB_TMP_PATH, JSON.stringify(db, null, 2), "utf8");
+  await fs.rename(DB_TMP_PATH, DB_FILE_PATH);
+}
+
+export async function readVaultDb(): Promise<VaultDatabase> {
+  if (isNeonConfigured()) {
+    const sql = await ensureNeonTable();
+    const rows = await sql`
+      SELECT data FROM private_vault_store WHERE id = 'main' LIMIT 1
+    `;
+    if (rows.length > 0 && rows[0]?.data) {
+      return rows[0].data as VaultDatabase;
+    }
+    const fresh = createFreshDatabase();
+    await sql`
+      INSERT INTO private_vault_store (id, data, updated_at)
+      VALUES ('main', ${JSON.stringify(fresh)}::jsonb, NOW())
+      ON CONFLICT (id) DO NOTHING
+    `;
+    return fresh;
+  }
+  return readLocalDb();
+}
+
+export async function mutateVaultDb<T>(
+  mutator: (db: VaultDatabase) => Promise<T> | T
+): Promise<T> {
+  const task = writeChain.then(async () => {
+    const db = await readVaultDb();
+    const result = await mutator(db);
+    if (isNeonConfigured()) {
+      const sql = await ensureNeonTable();
+      const nowSec = Math.floor(Date.now() / 1000);
+      db.revokedTokens = (db.revokedTokens || []).filter((t) => t.exp > nowSec);
+      await sql`
+        INSERT INTO private_vault_store (id, data, updated_at)
+        VALUES ('main', ${JSON.stringify(db)}::jsonb, NOW())
+        ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()
+      `;
+    } else {
+      await writeLocalDb(db);
+    }
+    return result;
+  });
+
+  writeChain = task.catch(() => undefined);
+  return task;
+}
