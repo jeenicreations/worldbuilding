@@ -3,11 +3,13 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import bcrypt from "bcryptjs";
 import { neon } from "@neondatabase/serverless";
+import { get as getBlob, put as putBlob } from "@vercel/blob";
 import type { VaultDatabase, VaultUser } from "./types";
 import { buildInitialSeedData } from "./seed-catalog";
 
 const PRIMARY_DB_PATH = path.resolve(process.cwd(), ".vault-data", "vault-db.json");
 const TMP_DB_PATH = path.resolve(os.tmpdir(), ".vault-data", "vault-db.json");
+const BLOB_DB_KEY = "_system/vault-db.json";
 
 function getWritableDbPath(err?: unknown): string {
   if (err && typeof err === "object" && "code" in err) {
@@ -69,6 +71,10 @@ function createFreshDatabase(): VaultDatabase {
 
 function isNeonConfigured(): boolean {
   return Boolean(process.env.DATABASE_URL);
+}
+
+function isBlobDbConfigured(): boolean {
+  return Boolean(process.env.BLOB_READ_WRITE_TOKEN);
 }
 
 async function ensureNeonTable() {
@@ -139,6 +145,35 @@ export async function readVaultDb(): Promise<VaultDatabase> {
     `;
     return fresh;
   }
+
+  if (isBlobDbConfigured()) {
+    try {
+      const res = await getBlob(BLOB_DB_KEY, {
+        access: "private",
+        useCache: false,
+      });
+      if (res && res.statusCode === 200 && res.stream) {
+        const text = await new Response(res.stream).text();
+        const parsed = JSON.parse(text) as VaultDatabase;
+        const nowSec = Math.floor(Date.now() / 1000);
+        parsed.revokedTokens = (parsed.revokedTokens || []).filter(
+          (t) => t.exp > nowSec
+        );
+        return parsed;
+      }
+    } catch {
+      // Seed fresh below if blob does not exist yet
+    }
+    const fresh = createFreshDatabase();
+    await putBlob(BLOB_DB_KEY, JSON.stringify(fresh, null, 2), {
+      access: "private",
+      contentType: "application/json",
+      addRandomSuffix: false,
+      allowOverwrite: true,
+    });
+    return fresh;
+  }
+
   return readLocalDb();
 }
 
@@ -157,6 +192,15 @@ export async function mutateVaultDb<T>(
         VALUES ('main', ${JSON.stringify(db)}::jsonb, NOW())
         ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()
       `;
+    } else if (isBlobDbConfigured()) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      db.revokedTokens = (db.revokedTokens || []).filter((t) => t.exp > nowSec);
+      await putBlob(BLOB_DB_KEY, JSON.stringify(db, null, 2), {
+        access: "private",
+        contentType: "application/json",
+        addRandomSuffix: false,
+        allowOverwrite: true,
+      });
     } else {
       await writeLocalDb(db);
     }

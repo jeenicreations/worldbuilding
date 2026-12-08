@@ -22,9 +22,9 @@ async function main() {
   loadEnvLocal();
   const blobToken = process.env.BLOB_READ_WRITE_TOKEN;
   const dbUrl = process.env.DATABASE_URL;
-  if (!blobToken || !dbUrl) {
+  if (!blobToken) {
     throw new Error(
-      "Set BLOB_READ_WRITE_TOKEN and DATABASE_URL in .env.local (e.g. via `vercel env pull .env.local`) before running seed:vercel."
+      "Set BLOB_READ_WRITE_TOKEN in .env.local (or environment) before running seed:vercel."
     );
   }
 
@@ -36,7 +36,8 @@ async function main() {
   const storageRoot = path.resolve(process.cwd(), ".vault-data", "storage");
 
   console.log(`Uploading ${db.photos.length} photos to Private Vercel Blob...`);
-  for (const photo of db.photos) {
+  for (let i = 0; i < db.photos.length; i++) {
+    const photo = db.photos[i];
     const filePath = path.resolve(storageRoot, photo.storageKey);
     const data = fs.readFileSync(filePath);
     await put(photo.storageKey, data, {
@@ -46,6 +47,9 @@ async function main() {
       allowOverwrite: true,
       token: blobToken,
     });
+    if ((i + 1) % 20 === 0 || i + 1 === db.photos.length) {
+      console.log(`Uploaded ${i + 1}/${db.photos.length} photos`);
+    }
   }
 
   console.log(`Uploading ${db.pdfs.length} private PDF(s) to Private Vercel Blob...`);
@@ -61,20 +65,31 @@ async function main() {
     });
   }
 
-  console.log("Syncing vault database state to Neon Postgres...");
-  const sql = neon(dbUrl);
-  await sql`
-    CREATE TABLE IF NOT EXISTS private_vault_store (
-      id TEXT PRIMARY KEY,
-      data JSONB NOT NULL,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )
-  `;
-  await sql`
-    INSERT INTO private_vault_store (id, data, updated_at)
-    VALUES ('main', ${JSON.stringify(db)}::jsonb, NOW())
-    ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()
-  `;
+  console.log("Uploading vault database catalog to Private Vercel Blob (_system/vault-db.json)...");
+  await put("_system/vault-db.json", JSON.stringify(db, null, 2), {
+    access: "private",
+    contentType: "application/json",
+    addRandomSuffix: false,
+    allowOverwrite: true,
+    token: blobToken,
+  });
+
+  if (dbUrl) {
+    console.log("Syncing vault database state to Neon Postgres...");
+    const sql = neon(dbUrl);
+    await sql`
+      CREATE TABLE IF NOT EXISTS private_vault_store (
+        id TEXT PRIMARY KEY,
+        data JSONB NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `;
+    await sql`
+      INSERT INTO private_vault_store (id, data, updated_at)
+      VALUES ('main', ${JSON.stringify(db)}::jsonb, NOW())
+      ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()
+    `;
+  }
 
   console.log("Done! All private media and database state seeded to Vercel.");
 }
