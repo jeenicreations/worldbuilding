@@ -23,9 +23,15 @@ export function VaultLoginScene({ unlocking = false }: VaultLoginSceneProps) {
     const scene = new THREE.Scene();
     scene.fog = new THREE.FogExp2(0x05020c, 0.045);
 
+    const getSize = () => ({
+      w: container.clientWidth || window.innerWidth,
+      h: container.clientHeight || window.innerHeight,
+    });
+    const { w: initW, h: initH } = getSize();
+
     const camera = new THREE.PerspectiveCamera(
       52,
-      container.clientWidth / Math.max(container.clientHeight, 1),
+      initW / Math.max(initH, 1),
       0.1,
       100
     );
@@ -37,7 +43,7 @@ export function VaultLoginScene({ unlocking = false }: VaultLoginSceneProps) {
       powerPreference: "high-performance",
     });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, isMobile ? 1.5 : 2));
-    renderer.setSize(container.clientWidth, container.clientHeight);
+    renderer.setSize(initW, initH);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.2;
     container.appendChild(renderer.domElement);
@@ -193,9 +199,10 @@ export function VaultLoginScene({ unlocking = false }: VaultLoginSceneProps) {
 
     const handleResize = () => {
       if (!container) return;
-      camera.aspect = container.clientWidth / Math.max(container.clientHeight, 1);
+      const { w, h } = getSize();
+      camera.aspect = w / Math.max(h, 1);
       camera.updateProjectionMatrix();
-      renderer.setSize(container.clientWidth, container.clientHeight);
+      renderer.setSize(w, h);
     };
     window.addEventListener("resize", handleResize);
 

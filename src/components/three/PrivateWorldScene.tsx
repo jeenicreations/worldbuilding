@@ -14,9 +14,15 @@ export function PrivateWorldScene() {
     const scene = new THREE.Scene();
     scene.fog = new THREE.FogExp2(0x05020b, 0.038);
 
+    const getSize = () => ({
+      w: container.clientWidth || window.innerWidth,
+      h: container.clientHeight || window.innerHeight,
+    });
+    const { w: initW, h: initH } = getSize();
+
     const camera = new THREE.PerspectiveCamera(
       55,
-      container.clientWidth / Math.max(container.clientHeight, 1),
+      initW / Math.max(initH, 1),
       0.1,
       100
     );
@@ -28,7 +34,7 @@ export function PrivateWorldScene() {
       powerPreference: "high-performance",
     });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, isMobile ? 1.4 : 1.8));
-    renderer.setSize(container.clientWidth, container.clientHeight);
+    renderer.setSize(initW, initH);
     container.appendChild(renderer.domElement);
 
     const ambient = new THREE.AmbientLight(0x5b21b6, 1.1);
@@ -122,9 +128,10 @@ export function PrivateWorldScene() {
 
     const onResize = () => {
       if (!container) return;
-      camera.aspect = container.clientWidth / Math.max(container.clientHeight, 1);
+      const { w, h } = getSize();
+      camera.aspect = w / Math.max(h, 1);
       camera.updateProjectionMatrix();
-      renderer.setSize(container.clientWidth, container.clientHeight);
+      renderer.setSize(w, h);
     };
     window.addEventListener("resize", onResize);
 

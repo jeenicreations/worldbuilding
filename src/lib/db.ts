@@ -1,3 +1,4 @@
+import os from "node:os";
 import fs from "node:fs/promises";
 import path from "node:path";
 import bcrypt from "bcryptjs";
@@ -5,8 +6,18 @@ import { neon } from "@neondatabase/serverless";
 import type { VaultDatabase, VaultUser } from "./types";
 import { buildInitialSeedData } from "./seed-catalog";
 
-const DB_FILE_PATH = path.resolve(process.cwd(), ".vault-data", "vault-db.json");
-const DB_TMP_PATH = `${DB_FILE_PATH}.tmp`;
+const PRIMARY_DB_PATH = path.resolve(process.cwd(), ".vault-data", "vault-db.json");
+const TMP_DB_PATH = path.resolve(os.tmpdir(), ".vault-data", "vault-db.json");
+
+function getWritableDbPath(err?: unknown): string {
+  if (err && typeof err === "object" && "code" in err) {
+    const code = (err as { code?: string }).code;
+    if (code === "EROFS" || code === "EACCES" || code === "EPERM") {
+      return TMP_DB_PATH;
+    }
+  }
+  return process.env.VERCEL ? TMP_DB_PATH : PRIMARY_DB_PATH;
+}
 
 let writeChain: Promise<unknown> = Promise.resolve();
 
@@ -73,30 +84,42 @@ async function ensureNeonTable() {
 }
 
 async function readLocalDb(): Promise<VaultDatabase> {
-  try {
-    const raw = await fs.readFile(DB_FILE_PATH, "utf8");
-    const parsed = JSON.parse(raw) as VaultDatabase;
-    // Prune expired revoked tokens lazily in memory
-    const nowSec = Math.floor(Date.now() / 1000);
-    parsed.revokedTokens = (parsed.revokedTokens || []).filter(
-      (t) => t.exp > nowSec
-    );
-    return parsed;
-  } catch {
-    const fresh = createFreshDatabase();
-    await fs.mkdir(path.dirname(DB_FILE_PATH), { recursive: true });
-    await fs.writeFile(DB_TMP_PATH, JSON.stringify(fresh, null, 2), "utf8");
-    await fs.rename(DB_TMP_PATH, DB_FILE_PATH);
-    return fresh;
+  for (const candidate of [PRIMARY_DB_PATH, TMP_DB_PATH]) {
+    try {
+      const raw = await fs.readFile(candidate, "utf8");
+      const parsed = JSON.parse(raw) as VaultDatabase;
+      const nowSec = Math.floor(Date.now() / 1000);
+      parsed.revokedTokens = (parsed.revokedTokens || []).filter(
+        (t) => t.exp > nowSec
+      );
+      return parsed;
+    } catch {
+      // try next path
+    }
   }
+  const fresh = createFreshDatabase();
+  await writeLocalDb(fresh);
+  return fresh;
 }
 
 async function writeLocalDb(db: VaultDatabase): Promise<void> {
   const nowSec = Math.floor(Date.now() / 1000);
   db.revokedTokens = (db.revokedTokens || []).filter((t) => t.exp > nowSec);
-  await fs.mkdir(path.dirname(DB_FILE_PATH), { recursive: true });
-  await fs.writeFile(DB_TMP_PATH, JSON.stringify(db, null, 2), "utf8");
-  await fs.rename(DB_TMP_PATH, DB_FILE_PATH);
+  const target = getWritableDbPath();
+  try {
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(`${target}.tmp`, JSON.stringify(db, null, 2), "utf8");
+    await fs.rename(`${target}.tmp`, target);
+  } catch (err) {
+    const fallback = getWritableDbPath(err);
+    if (fallback !== target) {
+      await fs.mkdir(path.dirname(fallback), { recursive: true });
+      await fs.writeFile(`${fallback}.tmp`, JSON.stringify(db, null, 2), "utf8");
+      await fs.rename(`${fallback}.tmp`, fallback);
+    } else {
+      throw err;
+    }
+  }
 }
 
 export async function readVaultDb(): Promise<VaultDatabase> {

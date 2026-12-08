@@ -89,8 +89,17 @@ export async function POST(request: NextRequest) {
     return response;
   } catch (err) {
     console.error("Login route error:", err);
+    const msg = err instanceof Error ? err.message : "";
+    const missingEnv =
+      msg.includes("VAULT_ADMIN_USERNAME") ||
+      msg.includes("VAULT_ADMIN_PASSWORD") ||
+      msg.includes("AUTH_SESSION_SECRET");
     return NextResponse.json(
-      { error: "Authentication service error." },
+      {
+        error: missingEnv
+          ? "Server auth environment variables are not configured yet (set VAULT_ADMIN_USERNAME, VAULT_ADMIN_PASSWORD, and AUTH_SESSION_SECRET)."
+          : "Authentication service error.",
+      },
       { status: 500, headers: { "Cache-Control": "no-store" } }
     );
   }
